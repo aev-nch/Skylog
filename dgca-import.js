@@ -1,39 +1,52 @@
 
 /*
- * SKYLOG — DGCA FORMAT IMPORTER
+ * SKYLOG — DGCA IMPORTER
  * Developed by Nachiketh
  *
  * Supports:
- * - DGCA-style multi-row Excel headings
- * - Merged headings
- * - Multiple workbook sheets
- * - CSV and Excel
- * - Flight date, aircraft, registration, crew and route
- * - Day/night and single/multi-engine time categories
- * - Preview before import
+ * - DGCA CSV and Excel imports
+ * - Multi-row DGCA headings
+ * - Merged Excel headings
+ * - Multiple worksheet detection
+ * - Correct departure and arrival mapping
+ * - Aircraft and registration mapping
+ * - Flight role and time categories
+ * - Day/night landing counts
+ * - HH:MM duration display
+ * - Preview before importing
  *
- * Requires XLSX library and SkyLog's existing database.
+ * Compatible with existing SkyLog index.html.
  */
 
 (function () {
   "use strict";
 
   const $ = id => document.getElementById(id);
+  const txt = v => String(v ?? "").trim();
 
-  function clean(value) {
-    return String(value ?? "")
+  function clean(v) {
+    return txt(v)
       .toLowerCase()
-      .replace(/[\r\n]+/g, " ")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
       .replace(/[^a-z0-9]/g, "");
   }
 
-  function text(value) {
-    return String(value ?? "").trim();
+  // Display minutes as HH:MM throughout SkyLog.
+  function formatHHMM(value) {
+    const n = Math.max(0, Math.round(Number(value) || 0));
+    return String(Math.floor(n / 60)).padStart(2, "0") +
+      ":" + String(n % 60).padStart(2, "0");
   }
+
+  // Replace the existing global formatter.
+  window.mins = formatHHMM;
 
   function csvRows(input) {
     const rows = [];
-    let row = [], cell = "", quoted = false;
+    let row = [];
+    let cell = "";
+    let quoted = false;
 
     for (let i = 0; i < input.length; i++) {
       const c = input[i];
@@ -70,70 +83,183 @@
     return rows;
   }
 
-  function flattenHeaders(rows, index) {
-    const height = Math.min(5, index + 1);
-    const start = Math.max(0, index - height + 1);
-    const headers = [];
-    const width = Math.max(...rows.slice(start, index + 1).map(r => r.length));
+  /*
+   * Build combined headings from multiple rows.
+   * Carry only known merged parent headings horizontally.
+   */
+  function flattenHeaders(rows, end) {
+    const start = Math.max(0, end - 4);
+    const matrix = rows.slice(start, end + 1)
+      .map(r => Array.isArray(r) ? r.map(txt) : []);
 
-    for (let col = 0; col < width; col++) {
-      const parts = [];
-      let previous = "";
+    const width = Math.max(0, ...matrix.map(r => r.length));
 
-      for (let r = start; r <= index; r++) {
-        let value = text(rows[r]?.[col]);
+    const parents = [
+      "departure",
+      "arrival",
+      "single engined aircraft",
+      "multi engined aircraft",
+      "single-engined aircraft",
+      "multi-engined aircraft",
+      "instrument",
+      "take off",
+      "take offs",
+      "landing",
+      "landings",
+      "flight"
+    ];
 
-        // Carry merged Excel headings across columns.
-        if (value) previous = value;
-        else value = previous;
+    for (const row of matrix) {
+      let carry = "";
 
-        if (value && !parts.includes(value)) parts.push(value);
+      for (let c = 0; c < width; c++) {
+        const value = row[c] || "";
+
+        if (value) {
+          carry = value;
+        } else if (
+          carry &&
+          parents.some(p => clean(carry).includes(clean(p)))
+        ) {
+          row[c] = carry;
+        }
       }
-
-      headers.push(parts.join(" "));
     }
 
-    return headers;
+    const result = [];
+
+    for (let c = 0; c < width; c++) {
+      const parts = [];
+
+      for (let r = 0; r < matrix.length; r++) {
+        const value = txt(matrix[r][c]);
+
+        if (
+          value &&
+          clean(value) !== clean(parts[parts.length - 1] || "")
+        ) {
+          parts.push(value);
+        }
+      }
+
+      result.push(parts.join(" "));
+    }
+
+    return result;
   }
 
   const aliases = {
-    date: ["dateofflight", "flightdate", "date"],
-    aircraft: ["aircrafttype", "aeroplanetype", "aircraft"],
-    registration: ["registration", "regno", "regn", "aircraftregistration"],
-    pic: ["pilotincommand", "picname", "captain", "instructor"],
-    copilot: ["copilot", "student", "pilotundertraining", "pilotut"],
-    departure: ["from", "departure", "departureaerodrome", "departureairport"],
-    arrival: ["to", "arrival", "destination", "arrivalaerodrome"],
-    offBlock: ["atd", "departuretime", "timeofdeparture", "offblock"],
-    onBlock: ["ata", "arrivaltime", "timeofarrival", "onblock"],
-    remarks: ["remarks", "exercise", "exercises", "observation", "comments"]
+    date: [
+      "dateofflight",
+      "flightdate"
+    ],
+
+    aircraft: [
+      "aircrafttype",
+      "aeroplanetype"
+    ],
+
+    registration: [
+      "regvtno",
+      "regno",
+      "registration",
+      "aircraftregistration"
+    ],
+
+    pic: [
+      "pilotincommand",
+      "picname"
+    ],
+
+    student: [
+      "copilotorstudent",
+      "student"
+    ],
+
+    departure: [
+      "departurefrom",
+      "from"
+    ],
+
+    arrival: [
+      "departureto",
+      "destination",
+      "to"
+    ],
+
+    offBlock: [
+      "offblock",
+      "atd",
+      "timeofdeparture"
+    ],
+
+    onBlock: [
+      "onblock",
+      "ata",
+      "timeofarrival"
+    ],
+
+    remarks: [
+      "instructionalexercises",
+      "remarks",
+      "exercises",
+      "comments"
+    ]
   };
 
+  /*
+   * Exact heading matches first.
+   * Short words such as "to", "from", "pic" must
+   * NEVER be matched as arbitrary substrings.
+   */
   function findColumn(headers, names) {
-    return headers.findIndex(header => {
-      const h = clean(header);
-      return names.some(name => h === name || h.includes(name));
-    });
+    const normalized = headers.map(clean);
+    const terms = names.map(clean);
+
+    const exact = normalized.findIndex(h =>
+      terms.includes(h)
+    );
+
+    if (exact >= 0) return exact;
+
+    return normalized.findIndex(h =>
+      terms.some(term =>
+        term.length >= 5 && h.includes(term)
+      )
+    );
   }
 
   function findHeader(rows) {
-    let best = { index: -1, score: 0 };
+    let best = {
+      index: -1,
+      score: 0,
+      headers: []
+    };
 
     for (let i = 0; i < Math.min(rows.length, 35); i++) {
       const headers = flattenHeaders(rows, i);
+
       let score = 0;
 
-      for (const names of Object.values(aliases)) {
-        if (findColumn(headers, names) >= 0) score++;
+      for (const key of Object.keys(aliases)) {
+        if (findColumn(headers, aliases[key]) >= 0) {
+          score++;
+        }
       }
 
-      if (score > best.score) best = { index: i, score };
+      if (score > best.score) {
+        best = {
+          index: i,
+          score,
+          headers
+        };
+      }
     }
 
     return best;
   }
 
-  function getValue(row, index) {
+  function get(row, index) {
     return index >= 0 ? row[index] ?? "" : "";
   }
 
@@ -144,53 +270,92 @@
       return value.toISOString().slice(0, 10);
     }
 
-    const s = text(value);
-
-    // Excel serial date.
     if (typeof value === "number" && value > 20000) {
-      const date = new Date(Date.UTC(1899, 11, 30) + value * 86400000);
-      return date.toISOString().slice(0, 10);
+      const d = new Date(
+        Date.UTC(1899, 11, 30) + value * 86400000
+      );
+
+      return d.toISOString().slice(0, 10);
     }
 
-    let m = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})$/);
+    const s = txt(value);
+
+    let m = s.match(
+      /^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})$/
+    );
 
     if (m) {
-      let year = +m[3];
-      if (year < 100) year += year < 50 ? 2000 : 1900;
+      let year = Number(m[3]);
+
+      if (year < 100) {
+        year += year < 50 ? 2000 : 1900;
+      }
 
       return [
         year,
-        String(+m[2]).padStart(2, "0"),
-        String(+m[1]).padStart(2, "0")
+        String(Number(m[2])).padStart(2, "0"),
+        String(Number(m[1])).padStart(2, "0")
+      ].join("-");
+    }
+
+    m = s.match(
+      /^(\d{4})[/-](\d{1,2})[/-](\d{1,2})/
+    );
+
+    if (m) {
+      return [
+        m[1],
+        String(Number(m[2])).padStart(2, "0"),
+        String(Number(m[3])).padStart(2, "0")
       ].join("-");
     }
 
     const d = new Date(s);
-    return isNaN(d) ? "" : d.toISOString().slice(0, 10);
+
+    return isNaN(d)
+      ? ""
+      : d.toISOString().slice(0, 10);
   }
 
-  function minutes(value) {
+  /*
+   * DGCA decimal-hour values are converted to minutes.
+   * Examples:
+   * 0.7  = 42 minutes
+   * 0.8  = 48 minutes
+   * 1.0  = 60 minutes
+   * 1:18 = 78 minutes
+   */
+  function durationMinutes(value) {
     if (value == null || value === "") return 0;
 
-    if (value instanceof Date) return 0;
+    const s = txt(value);
 
-    const s = text(value);
+    const hm = s.match(/^(\d{1,3}):(\d{2})$/);
 
-    // Decimal hours, e.g. 1.5 = 90 minutes.
-    if (/^\d+(\.\d+)?$/.test(s)) {
-      return Math.round(Number(s) * 60);
+    if (hm) {
+      return Number(hm[1]) * 60 + Number(hm[2]);
     }
 
-    // HH:MM.
-    const hm = s.match(/^(\d{1,3}):(\d{2})$/);
-    if (hm) return +hm[1] * 60 + +hm[2];
+    const hours = s.match(
+      /^(\d+(?:\.\d+)?)\s*h(?:ours?)?$/i
+    );
 
-    // 1h 20m.
-    const h = s.match(/(\d+(?:\.\d+)?)\s*h/i);
-    const m = s.match(/(\d+)\s*m/i);
+    if (hours) {
+      return Math.round(Number(hours[1]) * 60);
+    }
 
-    if (h || m) {
-      return Math.round((+(h?.[1] || 0)) * 60 + (+(m?.[1] || 0)));
+    const mixed = s.match(
+      /(\d+(?:\.\d+)?)\s*h.*?(\d+)\s*m/i
+    );
+
+    if (mixed) {
+      return Math.round(
+        Number(mixed[1]) * 60 + Number(mixed[2])
+      );
+    }
+
+    if (/^\d+(?:\.\d+)?$/.test(s)) {
+      return Math.round(Number(s) * 60);
     }
 
     return 0;
@@ -204,13 +369,15 @@
 
       if (!h) return;
 
-      const timeLike =
-        /singleengine|multiengine|single|multi/.test(h) &&
-        /(day|night)/.test(h) &&
-        /(pic|dual|copilot|student|pilot)/.test(h);
+      const engine = /singleengine|multiengine/.test(h);
+      const role = /pic|dual|copilot|student/.test(h);
 
-      if (timeLike) {
-        result.push({ index, header: text(header), key: h });
+      if (engine && role) {
+        result.push({
+          index,
+          header,
+          key: h
+        });
       }
     });
 
@@ -218,41 +385,56 @@
   }
 
   function chooseFlightTime(row, categories, role) {
-    const preferred = /solo|pic|picus|instructor/i.test(role)
+    const preferred = /solo|pic|picus/i.test(role)
       ? ["pic", "dual", "copilot", "student"]
-      : ["dual", "pic", "copilot", "student"];
+      : ["dual", "copilot", "student", "pic"];
 
-    const chosen = [];
     const breakdown = [];
 
-    for (const category of categories) {
-      const value = row[category.index];
-      const amount = minutes(value);
+    for (const c of categories) {
+      const amount = durationMinutes(row[c.index]);
 
       if (amount > 0) {
-        breakdown.push(category.header + ": " + text(value));
+        breakdown.push(
+          c.header + ": " + txt(row[c.index])
+        );
       }
     }
 
-    // Select one role category, rather than adding PIC and Dual
-    // columns together and accidentally double-counting the flight.
+    // Do not add PIC + Dual together: that could double-count.
     for (const wanted of preferred) {
-      const matches = categories.filter(c => c.key.includes(wanted));
+      const matches = categories.filter(c =>
+        c.key.includes(wanted)
+      );
 
       const amount = matches.reduce(
-        (sum, c) => sum + minutes(row[c.index]), 0
+        (sum, c) => sum + durationMinutes(row[c.index]),
+        0
       );
 
       if (amount > 0) {
-        chosen.push(amount);
-        break;
+        return {
+          airborne: amount,
+          breakdown: breakdown.join(" | ")
+        };
       }
     }
 
     return {
-      airborne: chosen[0] || 0,
+      airborne: 0,
       breakdown: breakdown.join(" | ")
     };
+  }
+
+  function countColumns(headers, terms) {
+    return headers
+      .map((h, index) => ({
+        h: clean(h),
+        index
+      }))
+      .filter(x =>
+        terms.some(t => x.h.includes(t))
+      );
   }
 
   function buildFlightRows(rows) {
@@ -260,12 +442,11 @@
 
     if (header.index < 0 || header.score < 3) {
       throw new Error(
-        "Could not identify DGCA headings. Check that the worksheet contains flight records."
+        "DGCA headings not recognised. Select the detailed flight entries worksheet."
       );
     }
 
-    const headers = flattenHeaders(rows, header.index);
-
+    const headers = header.headers;
     const map = {};
 
     for (const key in aliases) {
@@ -274,77 +455,105 @@
 
     const categories = categoryColumns(headers);
 
+    const dayColumns = countColumns(
+      headers,
+      ["daylanding", "dayldg"]
+    );
+
+    const nightColumns = countColumns(
+      headers,
+      ["nightlanding", "nightldg"]
+    );
+
+    const actualInstrument = headers.findIndex(h => {
+      const n = clean(h);
+      return n.includes("actualinstrument");
+    });
+
     const records = [];
 
-    for (let i = header.index + 1; i < rows.length; i++) {
+    for (
+      let i = header.index + 1;
+      i < rows.length;
+      i++
+    ) {
       const row = rows[i];
 
-      if (!row || !row.some(v => text(v))) continue;
+      if (!row || !row.some(v => txt(v))) continue;
 
-      const date = parseDate(getValue(row, map.date));
-      const aircraft = text(getValue(row, map.aircraft));
-      const registration = text(getValue(row, map.registration));
+      const date = parseDate(get(row, map.date));
+      const aircraft = txt(get(row, map.aircraft));
+      const registration = txt(get(row, map.registration));
 
-      // Ignore totals, blank rows and non-flight headings.
-      if (!date && !registration && !aircraft) continue;
       if (!date || !registration) continue;
 
-      const pic = text(getValue(row, map.pic));
-      const copilot = text(getValue(row, map.copilot));
+      const pic = txt(get(row, map.pic));
+      const student = txt(get(row, map.student));
 
       let role = "Dual";
 
-      if (/solo/i.test(copilot)) role = "Solo";
-      else if (/picus|p1.*supervision/i.test(copilot)) role = "PICUS";
-      else if (/copilot/i.test(copilot)) role = "Co-pilot";
+      if (/solo/i.test(student)) {
+        role = "Solo";
+      } else if (/picus/i.test(student)) {
+        role = "PICUS";
+      } else if (/co.?pilot/i.test(student)) {
+        role = "Co-pilot";
+      }
 
-      const time = chooseFlightTime(row, categories, role);
+      const time = chooseFlightTime(
+        row,
+        categories,
+        role
+      );
 
-      const departure = text(getValue(row, map.departure));
-      const arrival = text(getValue(row, map.arrival));
-      const remarks = text(getValue(row, map.remarks));
-
-      const dayColumns = headers
-        .map((h, index) => ({ h: clean(h), index }))
-        .filter(x => /day/.test(x.h) && /landing|ldg/.test(x.h));
-
-      const nightColumns = headers
-        .map((h, index) => ({ h: clean(h), index }))
-        .filter(x => /night/.test(x.h) && /landing|ldg/.test(x.h));
+      const departure = txt(get(row, map.departure));
+      const arrival = txt(get(row, map.arrival));
 
       const dayLandings = dayColumns.reduce(
-        (sum, c) => sum + (parseInt(row[c.index], 10) || 0), 0
+        (sum, c) =>
+          sum + (parseInt(row[c.index], 10) || 0),
+        0
       );
 
       const nightLandings = nightColumns.reduce(
-        (sum, c) => sum + (parseInt(row[c.index], 10) || 0), 0
+        (sum, c) =>
+          sum + (parseInt(row[c.index], 10) || 0),
+        0
       );
 
-      const actualInstrument = headers.findIndex(h =>
-        /actualinstrument/.test(clean(h))
-      );
+      const remarks = [
+        txt(get(row, map.remarks)),
+        time.breakdown
+          ? "DGCA time breakdown: " + time.breakdown
+          : ""
+      ].filter(Boolean).join(" | ");
 
-      const instrument = minutes(getValue(row, actualInstrument));
+      const instrument = durationMinutes(
+        get(row, actualInstrument)
+      );
 
       records.push({
         date,
         aircraft,
         registration,
         role,
-        pic,
+        pic: pic || student,
         departure,
         arrival,
-        offBlock: text(getValue(row, map.offBlock)),
-        onBlock: text(getValue(row, map.onBlock)),
+        offBlock: "",
+        onBlock: "",
         airborne: time.airborne,
         dayLandings,
         nightLandings,
         instrument,
         xc: 0,
-        crossCountry: /cross.?country|navigation|x.?c/i.test(remarks)
-          ? "Yes" : "No",
-        remarks,
-        dgcaTimeBreakdown: time.breakdown
+
+        // Only mark XC when explicitly indicated.
+        crossCountry: /\bcross[\s-]?country\b|\bxc\b/i.test(
+          txt(get(row, map.remarks))
+        ) ? "Yes" : "No",
+
+        remarks
       });
     }
 
@@ -356,55 +565,81 @@
     };
   }
 
-  function preview(records, info) {
-    const safe = value => String(value ?? "").replace(
+  function escapeHTML(value) {
+    return String(value ?? "").replace(
       /[&<>"']/g,
       c => ({
-        "&": "&amp;", "<": "&lt;", ">": "&gt;",
-        '"': "&quot;", "'": "&#39;"
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+        '"': "&quot;",
+        "'": "&#39;"
       })[c]
     );
+  }
 
-    const sample = records.slice(0, 15);
+  function showPreview(records, info) {
+    const sample = records.slice(0, 30);
 
     $("preview").innerHTML = `
-      <h3>DGCA import preview</h3>
+      <h3>DGCA Import Preview</h3>
+
       <p class="muted">
         ${records.length} flight records detected.
-        ${info.categories} time-category columns identified.
+        ${info.categories} time-category columns found.
       </p>
+
       <p class="muted">
-        Please verify the selected time category and landing counts
+        Check route, aircraft, time and landing counts
         before importing.
       </p>
+
       <div style="overflow:auto">
-      <table>
-        <thead>
-          <tr>
-            <th>Date</th><th>Aircraft</th><th>Registration</th>
-            <th>PIC</th><th>Route</th><th>Role</th><th>Time</th>
-          </tr>
-        </thead>
-        <tbody>
-        ${sample.map(f => `
-          <tr>
-            <td>${safe(f.date)}</td>
-            <td>${safe(f.aircraft)}</td>
-            <td>${safe(f.registration)}</td>
-            <td>${safe(f.pic)}</td>
-            <td>${safe(f.departure)} – ${safe(f.arrival)}</td>
-            <td>${safe(f.role)}</td>
-            <td>${f.airborne} min</td>
-          </tr>
-        `).join("")}
-        </tbody>
-      </table>
+        <table>
+          <thead>
+            <tr>
+              <th>Date</th>
+              <th>Aircraft</th>
+              <th>Registration</th>
+              <th>PIC</th>
+              <th>Route</th>
+              <th>Role</th>
+              <th>Airborne</th>
+              <th>Landings</th>
+            </tr>
+          </thead>
+
+          <tbody>
+            ${sample.map(f => `
+              <tr>
+                <td>${escapeHTML(f.date)}</td>
+                <td>${escapeHTML(f.aircraft)}</td>
+                <td>${escapeHTML(f.registration)}</td>
+                <td>${escapeHTML(f.pic)}</td>
+                <td>
+                  ${escapeHTML(f.departure)}
+                  –
+                  ${escapeHTML(f.arrival)}
+                </td>
+                <td>${escapeHTML(f.role)}</td>
+                <td>${formatHHMM(f.airborne)}</td>
+                <td>
+                  ${f.dayLandings + f.nightLandings}
+                </td>
+              </tr>
+            `).join("")}
+          </tbody>
+        </table>
       </div>
+
       <div class="actions">
         <button class="primary" onclick="commitImport()">
           Import ${records.length} flights
         </button>
-        <button onclick="cancelDGCAImport()">Cancel</button>
+
+        <button onclick="cancelDGCAImport()">
+          Cancel
+        </button>
       </div>
     `;
   }
@@ -415,11 +650,12 @@
     $("importStatus").textContent = "Import cancelled.";
   };
 
-  // Replace SkyLog's original startImport function.
   window.startImport = async function () {
     const file = $("importFile").files[0];
 
-    if (!file) return alert("Choose a file first.");
+    if (!file) {
+      return alert("Choose a file first.");
+    }
 
     $("importStatus").textContent = "Reading DGCA file...";
     $("preview").innerHTML = "";
@@ -430,15 +666,22 @@
       let parsed;
 
       if (ext === "csv") {
-        parsed = buildFlightRows(csvRows(await file.text()));
+        parsed = buildFlightRows(
+          csvRows(await file.text())
+        );
       } else if (ext === "xlsx" || ext === "xls") {
         if (!window.XLSX) {
-          throw new Error("Excel library unavailable.");
+          throw new Error(
+            "Excel reader unavailable. Reload while connected to the internet."
+          );
         }
 
         const workbook = XLSX.read(
           await file.arrayBuffer(),
-          { type: "array", cellDates: true }
+          {
+            type: "array",
+            cellDates: true
+          }
         );
 
         let best = null;
@@ -449,7 +692,8 @@
           const rows = XLSX.utils.sheet_to_json(sheet, {
             header: 1,
             defval: "",
-            raw: false
+            raw: false,
+            dateNF: "dd/mm/yyyy"
           });
 
           try {
@@ -457,10 +701,15 @@
 
             if (
               candidate.records.length &&
-              (!best || candidate.records.length > best.records.length)
+              (
+                !best ||
+                candidate.records.length > best.records.length
+              )
             ) {
-              best = candidate;
-              best.sheetName = sheetName;
+              best = {
+                ...candidate,
+                sheetName
+              };
             }
           } catch (_) {
             // Try the next worksheet.
@@ -469,19 +718,21 @@
 
         if (!best) {
           throw new Error(
-            "No worksheet with recognisable DGCA flight headings was found."
+            "No worksheet with recognisable DGCA flight entries was found."
           );
         }
 
         parsed = best;
       } else {
         throw new Error(
-          "This DGCA importer supports CSV and Excel files. PDF needs separate table extraction."
+          "This importer supports CSV and Excel. PDF files require separate table extraction."
         );
       }
 
       if (!parsed.records.length) {
-        throw new Error("No flight entries were detected.");
+        throw new Error(
+          "No flight records were detected."
+        );
       }
 
       pending = parsed.records.map(f => ({
@@ -492,15 +743,28 @@
       $("importStatus").textContent =
         "DGCA format recognised" +
         (parsed.sheetName ? " — " + parsed.sheetName : "") +
-        ". Review before importing.";
+        ". Review the preview.";
 
-      preview(pending, parsed);
+      showPreview(pending, parsed);
+
+      // Refresh totals and tables using HH:MM formatting.
+      if (typeof window.render === "function") {
+        window.render();
+      }
 
     } catch (error) {
       $("importStatus").textContent =
-        "DGCA import error: " + error.message;
+        "DGCA import error: " +
+        (error && error.message ? error.message : String(error));
+
+      console.error("SkyLog DGCA import:", error);
     }
   };
 
-  console.log("SkyLog DGCA importer loaded.");
+  console.log("SkyLog DGCA importer loaded successfully.");
+
+  if (typeof window.render === "function") {
+    window.render();
+  }
+
 })();
