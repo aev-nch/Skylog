@@ -555,5 +555,447 @@ function commitImport(){let existing=new Set(db.flights.map(f=>[f.date,f.from,f.
 applyTheme();
 render();
 </script>
+ 
+<style>
+/* SkyLog route arrow alignment */
+.route-line {
+  height: 2px !important;
+  flex-shrink: 0;
+}
+
+.route-line::after {
+  content: "";
+  position: absolute;
+  width: 7px;
+  height: 7px;
+  right: 0;
+  top: 50%;
+  border-top: 2px solid var(--cyan);
+  border-right: 2px solid var(--cyan);
+  transform: translateY(-50%) rotate(45deg);
+  color: transparent;
+  font-size: 0;
+}
+
+/* Landing classification controls */
+.landing-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  grid-column: 1 / -1;
+  padding-top: 10px;
+  border-top: 1px solid #203149;
+}
+
+.landing-controls button {
+  border: 1px solid #30445e;
+  border-radius: 10px;
+  padding: 8px 12px;
+  background: #14243a;
+  color: #dceaff;
+  font-size: 11px;
+  font-weight: 750;
+}
+
+.landing-controls button.day {
+  border-color: #a77d39;
+  color: #ffd58b;
+}
+
+.landing-controls button.night {
+  border-color: #7560b5;
+  color: #c8baff;
+}
+
+.landing-controls button.auto {
+  border-color: #367d88;
+  color: #8ce8ee;
+}
+
+.landing-controls button:active {
+  transform: scale(.96);
+}
+
+.landing-status {
+  grid-column: 1 / -1;
+  color: #8ea2bb;
+  font-size: 10px;
+}
+</style>
+
+<script>
+(function () {
+  "use strict";
+
+  /* Airport coordinates for automatic sunset calculation.
+     Coordinates are approximate airport reference coordinates. */
+
+  const SKYLOG_AIRPORTS = {
+    VOHY: [17.2403, 78.4294],
+    VOBL: [13.1986, 77.7066],
+    VOBG: [12.9499, 77.6682],
+    VOMM: [12.9941, 80.1709],
+    VOML: [12.9613, 74.8901],
+    VOCI: [10.1520, 76.4019],
+    VOTV: [8.4821, 76.9201],
+    VOGO: [15.3808, 73.8314],
+    VAAH: [23.0772, 72.6347],
+    VECC: [22.6547, 88.4467],
+    VEBS: [20.2444, 85.8178],
+    VANP: [21.0922, 79.0472],
+    VABP: [23.2875, 77.3374],
+    VILK: [26.7606, 80.8893],
+    VIDP: [28.5562, 77.1000],
+    VOBR: [15.8593, 74.6183]
+  };
+
+  function skylogTotalLandings(f) {
+    const day = Math.max(0, Number(f.dayLandings || 0));
+    const night = Math.max(0, Number(f.nightLandings || 0));
+    const split = day + night;
+
+    if (
+      f.totalLandings !== undefined &&
+      f.totalLandings !== null &&
+      f.totalLandings !== ""
+    ) {
+      const saved = Number(f.totalLandings);
+      if (Number.isFinite(saved) && saved >= 0) {
+        return Math.max(saved, split);
+      }
+    }
+
+    const remarks = String(f.remarks || "");
+    const patterns = [
+      /\blandings?\s*[:= -]?\s*(\d+)\b/i,
+      /\b(\d+)\s*(?:total\s*)?landings?\b/i,
+      /\b(\d+)\s*ldg\b/i,
+      /\bldg\s*[:= -]?\s*(\d+)\b/i
+    ];
+
+    for (const pattern of patterns) {
+      const match = remarks.match(pattern);
+      if (match) return Math.max(Number(match[1]), split);
+    }
+
+    return split;
+  }
+
+  /* Calculate approximate UTC sunset using the NOAA solar formula. */
+  function skylogSunsetUTC(dateString, latitude, longitude) {
+    const date = new Date(dateString + "T00:00:00Z");
+
+    if (Number.isNaN(date.getTime())) return null;
+
+    const start = new Date(Date.UTC(
+      date.getUTCFullYear(), 0, 0
+    ));
+
+    const dayNumber = Math.floor(
+      (date - start) / 86400000
+    );
+
+    const lngHour = longitude / 15;
+    const t = dayNumber + ((18 - lngHour) / 24);
+
+    const M = (0.9856 * t) - 3.289;
+
+    let L = M
+      + (1.916 * Math.sin(M * Math.PI / 180))
+      + (0.020 * Math.sin(2 * M * Math.PI / 180))
+      + 282.634;
+
+    L = (L + 360) % 360;
+
+    let RA = Math.atan(
+      0.91764 * Math.tan(L * Math.PI / 180)
+    ) * 180 / Math.PI;
+
+    RA = (RA + 360) % 360;
+
+    const Lquadrant = Math.floor(L / 90) * 90;
+    const RAquadrant = Math.floor(RA / 90) * 90;
+
+    RA = (RA + Lquadrant - RAquadrant) / 15;
+
+    const sinDec =
+      0.39782 * Math.sin(L * Math.PI / 180);
+
+    const cosDec = Math.cos(Math.asin(sinDec));
+
+    const cosH = (
+      Math.cos(90.833 * Math.PI / 180)
+      - (sinDec * Math.sin(latitude * Math.PI / 180))
+    ) / (
+      cosDec * Math.cos(latitude * Math.PI / 180)
+    );
+
+    if (cosH < -1 || cosH > 1) return null;
+
+    let H = 360 - Math.acos(cosH) * 180 / Math.PI;
+    H /= 15;
+
+    const T = H + RA - (0.06571 * t) - 6.622;
+
+    let UT = T - lngHour;
+    UT = ((UT % 24) + 24) % 24;
+
+    return new Date(date.getTime() + UT * 3600000);
+  }
+
+  function skylogArrivalDate(f) {
+    if (!f.date || !f.on) return null;
+
+    const arrival = new Date(
+      f.date + "T" + f.on + ":00Z"
+    );
+
+    if (Number.isNaN(arrival.getTime())) return null;
+
+    // If arrival clock time is earlier than departure clock time,
+    // assume the flight crossed midnight.
+    if (
+      f.off &&
+      /^\d{2}:\d{2}$/.test(f.off) &&
+      f.on < f.off
+    ) {
+      arrival.setUTCDate(arrival.getUTCDate() + 1);
+    }
+
+    return arrival;
+  }
+
+  function skylogAutoLandingPeriod(f) {
+    const destination = String(f.to || "")
+      .trim()
+      .toUpperCase();
+
+    const coordinates = SKYLOG_AIRPORTS[destination];
+
+    if (!coordinates) {
+      alert(
+        "Airport coordinates are not available for " +
+        destination +
+        ". Please choose Day or Night manually."
+      );
+      return null;
+    }
+
+    const arrival = skylogArrivalDate(f);
+
+    if (!arrival) {
+      alert(
+        "Arrival date or UTC on-block time is missing. " +
+        "Please enter the arrival time before using Auto."
+      );
+      return null;
+    }
+
+    const dateString =
+      arrival.getUTCFullYear() + "-" +
+      String(arrival.getUTCMonth() + 1).padStart(2, "0") + "-" +
+      String(arrival.getUTCDate()).padStart(2, "0");
+
+    const sunset = skylogSunsetUTC(
+      dateString,
+      coordinates[0],
+      coordinates[1]
+    );
+
+    if (!sunset) {
+      alert("Could not calculate sunset for this airport and date.");
+      return null;
+    }
+
+    // Night classification starts 20 minutes after sunset.
+    const nightStart = sunset.getTime() + 20 * 60000;
+
+    return arrival.getTime() >= nightStart
+      ? "night"
+      : "day";
+  }
+
+  /* Assign the flight's total landings to the selected category. */
+  window.setFlightLandingClass = function (id, mode) {
+    const flight = db.flights.find(f => f.id === id);
+
+    if (!flight) return;
+
+    const total = skylogTotalLandings(flight);
+
+    if (total <= 0) {
+      alert("There are no recorded landings for this flight.");
+      return;
+    }
+
+    if (mode === "auto") {
+      mode = skylogAutoLandingPeriod(flight);
+      if (!mode) return;
+    }
+
+    if (mode !== "day" && mode !== "night") return;
+
+    flight.totalLandings = total;
+    flight.dayLandings = mode === "day" ? total : 0;
+    flight.nightLandings = mode === "night" ? total : 0;
+    flight.landingPeriod = mode;
+
+    save();
+    render();
+  };
+
+  /* Correct total, day and night landing statistics. */
+  const previousStats = window.flightsStats;
+
+  window.flightsStats = function () {
+    const stats = previousStats();
+
+    stats.landings = 0;
+    stats.day = 0;
+    stats.night = 0;
+
+    db.flights.forEach(f => {
+      const total = skylogTotalLandings(f);
+
+      stats.landings += total;
+
+      if (f.landingPeriod === "day") {
+        stats.day += total;
+      } else if (f.landingPeriod === "night") {
+        stats.night += total;
+      } else {
+        stats.day += Math.max(0, Number(f.dayLandings || 0));
+        stats.night += Math.max(0, Number(f.nightLandings || 0));
+      }
+    });
+
+    return stats;
+  };
+
+  /* Replace flight cards while retaining existing card functionality. */
+  window.flightCard = function (f, i = 0) {
+    const total = skylogTotalLandings(f);
+
+    const status = f.landingPeriod === "day"
+      ? "Classified as day"
+      : f.landingPeriod === "night"
+        ? "Classified as night"
+        : "Not classified yet";
+
+    return `
+      <article class="flight-card"
+        onclick="this.classList.toggle('open')"
+        style="animation-delay:${i * .045}s">
+
+        <div class="flight-top">
+          <div class="route">
+            <span class="airport">${esc(f.from || "—")}</span>
+            <span class="route-line"></span>
+            <span class="airport">${esc(f.to || "—")}</span>
+          </div>
+          <span class="tag ${f.role === "Solo" ? "solo" : "dual"}">
+            ${esc(f.role || "Review")}
+          </span>
+        </div>
+
+        <div class="flight-meta">
+          <span>${dateFmt(f.date)}</span>
+          <span><b>${esc(f.aircraftReg || f.aircraftType || "Aircraft —")}</b></span>
+          <span><b>${dur(f.duration)}</b></span>
+          <span>${esc(f.pic || "PIC not entered")}</span>
+        </div>
+
+        <div class="flight-expand">
+
+          <div class="detail">
+            <small>Off / On block (UTC)</small>
+            <b>${esc(f.off || "—")} / ${esc(f.on || "—")}</b>
+          </div>
+
+          <div class="detail">
+            <small>Aircraft</small>
+            <b>${esc(f.aircraftType || "—")} · ${esc(f.aircraftReg || "—")}</b>
+          </div>
+
+          <div class="detail">
+            <small>Total landings</small>
+            <b>${total}</b>
+          </div>
+
+          <div class="detail">
+            <small>Day / Night landings</small>
+            <b>${Number(f.dayLandings || 0)} / ${Number(f.nightLandings || 0)}</b>
+          </div>
+
+          <div class="detail">
+            <small>Cross-country</small>
+            <b>${dur(f.xc)}</b>
+          </div>
+
+          <div class="detail">
+            <small>Instrument</small>
+            <b>${dur(f.instrument)}</b>
+          </div>
+
+          <div class="detail">
+            <small>Source / PIC</small>
+            <b>${f.source === "import" || f.source === "DGCA Excel" ? "Uploaded" : "Manual"} · ${esc(f.pic || "—")}</b>
+          </div>
+
+          ${f.remarks ? `
+            <div class="detail" style="grid-column:1/-1">
+              <small>Remarks</small>
+              <b>${esc(f.remarks)}</b>
+            </div>
+          ` : ""}
+
+          <div class="landing-controls"
+            onclick="event.stopPropagation()">
+
+            <button class="day"
+              onclick="setFlightLandingClass('${f.id}','day')">
+              ☀ Day
+            </button>
+
+            <button class="night"
+              onclick="setFlightLandingClass('${f.id}','night')">
+              ☾ Night
+            </button>
+
+            <button class="auto"
+              onclick="setFlightLandingClass('${f.id}','auto')">
+              ◷ Auto · Sunset +20m
+            </button>
+
+          </div>
+
+          <div class="landing-status">${status}</div>
+
+        </div>
+
+        <div class="card-actions"
+          onclick="event.stopPropagation()">
+
+          <button class="btn small"
+            onclick="editFlight('${f.id}')">
+            Edit
+          </button>
+
+          <button class="btn small danger"
+            onclick="deleteFlight('${f.id}')">
+            Delete
+          </button>
+
+        </div>
+      </article>
+    `;
+  };
+
+  console.log("SkyLog landing and route patch loaded.");
+
+  render();
+
+})();
+</script>
 </body>
 </html>
