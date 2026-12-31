@@ -179,4 +179,7 @@ function editPending(i){let x=pendingImport[i];openModal(`<div class="modal-head
 function savePending(e,i){e.preventDefault();let d=Object.fromEntries(new FormData(e.target)),x=pendingImport[i],ac=db.aircraft.find(a=>a.reg.toUpperCase()===String(d.aircraftReg).toUpperCase());Object.assign(x,d,{duration:importMins(d.duration),date:parseDate(d.date),from:d.from.toUpperCase(),to:d.to.toUpperCase(),off:normalizeTime(d.off),on:normalizeTime(d.on),aircraftId:ac?.id||'',aircraftReg:String(d.aircraftReg||'').toUpperCase(),needsReview:!d.date||!d.from||!d.to||!importMins(d.duration)||d.role==='Review'||!d.aircraftReg});showImportPreview('Import preview',pendingImport.filter(y=>!y.needsReview).length,false)}
 function commitImport(){let existing=new Set(db.flights.map(f=>[f.date,f.from,f.to,f.duration,f.aircraftReg].join('|'))),added=0,dupes=0,review=0;for(let f of pendingImport){if(f.needsReview){review++;continue}let key=[f.date,f.from,f.to,f.duration,f.aircraftReg].join('|');if(existing.has(key)){dupes++;continue}db.flights.push(f);existing.add(key);added++}save();closeModal();pendingImport=[];moreTab='uploaded';page='more';document.querySelectorAll('.navitem').forEach(b=>b.classList.toggle('active',b.dataset.page==='more'));render();alert(`Imported ${added} flights. Skipped ${dupes} likely duplicates and ${review} rows needing review.`)}
 applyTheme();render();
-</script></body></html>
+</script>
+<script src="./skylog-dgca-fix.js"></script>
+</body>
+</html>
