@@ -1,79 +1,204 @@
 
-/* SkyLog DGCA template fix — load after the original inline SkyLog script. */
+/* SkyLog DGCA importer and dashboard fix
+   Developed by Nachiketh S Ram
+*/
 (() => {
   'use strict';
 
   const looksLikeDGCAFixed = rows => {
     let hits = 0;
+
     for (const r of rows || []) {
       if (!Array.isArray(r)) continue;
+
       const date = parseDate(r[2] || r[1]);
       const type = String(r[3] ?? '').trim();
       const reg = String(r[4] ?? '').trim();
       const from = cleanAirport(r[8]);
       const to = cleanAirport(r[9]);
+
       if (date && type && reg && from && to) hits++;
     }
+
     return hits >= 2;
+  };
+
+  // Extract the total landing count from DGCA Remarks.
+  const extractTotalLandings = value => {
+    if (value == null || String(value).trim() === '') {
+      return null;
+    }
+
+    const text = String(value).toLowerCase();
+
+    // Explicit day/night split: add both, without assuming a split.
+    const dayPatterns = [
+      /\b(\d+)\s*(?:day|daytime)\s*(?:landings?|ldg)\b/i,
+      /\b(?:day|daytime)\s*(?:landings?|ldg)?\s*[:= -]\s*(\d+)\b/i
+    ];
+
+    const nightPatterns = [
+      /\b(\d+)\s*(?:night|nighttime)\s*(?:landings?|ldg)\b/i,
+      /\b(?:night|nighttime)\s*(?:landings?|ldg)?\s*[:= -]\s*(\d+)\b/i
+    ];
+
+    const findNumber = patterns => {
+      for (const pattern of patterns) {
+        const match = text.match(pattern);
+        if (match) return Number(match[1]);
+      }
+      return null;
+    };
+
+    const day = findNumber(dayPatterns);
+    const night = findNumber(nightPatterns);
+
+    if (day !== null || night !== null) {
+      return (day || 0) + (night || 0);
+    }
+
+    // DGCA examples:
+    // Landings: 1;
+    // Landings: 3;
+    // 4 landings
+    // 5 LDG
+    // LDG: 4
+
+    const patterns = [
+      /\blandings?\s*[:= -]?\s*(\d+)\b/i,
+      /\b(\d+)\s*(?:total\s*)?landings?\b/i,
+      /\b(\d+)\s*ldg\b/i,
+      /\bldg\s*[:= -]?\s*(\d+)\b/i
+    ];
+
+    for (const pattern of patterns) {
+      const match = text.match(pattern);
+      if (match) return Number(match[1]);
+    }
+
+    return null;
+  };
+
+  // Total landings for one flight.
+  const totalLandingsForFlight = flight => {
+    const fromRemarks = extractTotalLandings(
+      flight?.remarks
+    );
+
+    if (fromRemarks !== null) return fromRemarks;
+
+    if (
+      flight?.totalLandings !== undefined &&
+      flight?.totalLandings !== null &&
+      flight?.totalLandings !== ''
+    ) {
+      const saved = Number(flight.totalLandings);
+
+      if (Number.isFinite(saved) && saved >= 0) {
+        return saved;
+      }
+    }
+
+    return Math.max(
+      0,
+      Number(flight?.dayLandings || 0) +
+      Number(flight?.nightLandings || 0)
+    );
+  };
+
+  // Total across the complete logbook.
+  const calculateTotalLandings = flights => {
+    return (flights || []).reduce(
+      (sum, flight) => sum + totalLandingsForFlight(flight),
+      0
+    );
   };
 
   const parseDGCAFixed = rows => {
     const flights = [];
+
     for (const row of rows || []) {
       if (!Array.isArray(row)) continue;
 
       const date = parseDate(row[2] || row[1]);
       const type = String(row[3] ?? '').trim();
       const reg = String(row[4] ?? '').trim().toUpperCase();
+
       const from = cleanAirport(row[8]);
       const to = cleanAirport(row[9]);
 
-      if (!date || !type || !reg || !from || !to) continue;
+      if (!date || !type || !reg || !from || !to) {
+        continue;
+      }
 
+      // K = Flight Departure Time.
       const off = normalizeTime(row[10]);
+
+      // M = Flight Arrival Time.
       const on = normalizeTime(row[12]);
-      const validClock = v => /^([01]\d|2[0-3]):[0-5]\d$/.test(v);
+
+      const validClock = v =>
+        /^([01]\d|2[0-3]):[0-5]\d$/.test(v);
+
       const offTime = validClock(off) ? off : '';
       const onTime = validClock(on) ? on : '';
 
-      const arrivalDate = parseDate(row[11] || row[2] || row[1]);
+      const arrivalDate = parseDate(
+        row[11] || row[2] || row[1]
+      );
+
       let derived = 0;
 
       if (offTime && onTime) {
         const dayDelta = arrivalDate && date
           ? Math.round(
-              (Date.parse(arrivalDate + 'T00:00:00Z') -
-               Date.parse(date + 'T00:00:00Z')) / 86400000
+              (
+                Date.parse(arrivalDate + 'T00:00:00Z') -
+                Date.parse(date + 'T00:00:00Z')
+              ) / 86400000
             )
           : 0;
 
         derived = Math.max(
           0,
-          dayDelta * 1440 + clockMins(onTime) - clockMins(offTime)
+          dayDelta * 1440 +
+          clockMins(onTime) -
+          clockMins(offTime)
         );
 
         if (!dayDelta && derived === 0) {
           derived =
-            (clockMins(onTime) - clockMins(offTime) + 1440) % 1440;
+            (
+              clockMins(onTime) -
+              clockMins(offTime) +
+              1440
+            ) % 1440;
         }
       }
 
-      // N:AA are separate DGCA aircraft/role time categories.
+      // Separate DGCA aircraft-time categories.
       const categoryMinutes = row
         .slice(13, 27)
-        .reduce((sum, value) => sum + importMins(value), 0);
+        .reduce(
+          (sum, value) => sum + importMins(value),
+          0
+        );
 
       const duration = derived || categoryMinutes;
 
-      // G = PIC, H = Co-pilot / Student.
+      // G = Pilot-in-Command.
+      // H = Co-pilot or Student.
       const names = [row[6], row[7]]
         .map(v => String(v ?? '').trim())
         .filter(v => v && v.toUpperCase() !== 'SELF');
 
       const pic = [...new Set(names)].join(' / ');
-      const role =
-        names.length >= 2 ? 'Dual' :
-        names.length === 1 ? 'Solo' : 'Review';
+
+      const role = names.length >= 2
+        ? 'Dual'
+        : names.length === 1
+          ? 'Solo'
+          : 'Review';
 
       const aircraft = db.aircraft.find(
         a => String(a.reg || '').toUpperCase() === reg
@@ -82,9 +207,15 @@
       const exercise = String(row[30] ?? '').trim();
       const remarksText = String(row[32] ?? '').trim();
       const comment = String(row[35] ?? '').trim();
-      const remarks = [exercise, remarksText, comment]
-        .filter(v => v && v !== ' ')
-        .join(' · ');
+
+      const remarks = [
+        exercise,
+        remarksText,
+        comment
+      ].filter(v => v && v !== ' ').join(' · ');
+
+      // Extract count specifically from the DGCA Remarks column.
+      const totalLandings = extractTotalLandings(remarksText);
 
       flights.push({
         id: uid(),
@@ -94,15 +225,26 @@
         off: offTime,
         on: onTime,
         duration,
+
         aircraftId: aircraft?.id || '',
         aircraftType: type,
         aircraftReg: reg,
+
         pic,
         role,
+
+        // Keep day/night unknown unless separately recorded.
         dayLandings: 0,
         nightLandings: 0,
+
+        // Store the day/night-independent total.
+        totalLandings,
+
         xc: importMins(row[31]),
-        instrument: importMins(row[27]) + importMins(row[28]),
+        instrument:
+          importMins(row[27]) +
+          importMins(row[28]),
+
         remarks,
         source: 'DGCA Excel',
         needsReview: !duration || role === 'Review'
@@ -112,28 +254,45 @@
     return flights;
   };
 
+  // Expose helpers for other SkyLog sections and testing.
+  window.extractDGCAFlightLandings = extractTotalLandings;
+
+  window.getSkyLogTotalLandings = () =>
+    calculateTotalLandings(db?.flights || []);
+
+  // DGCA import.
   window.handleImport = async function(event) {
     const file = event.target.files?.[0];
+
     event.target.value = '';
+
     if (!file) return;
 
     try {
       if (file.name.toLowerCase().endsWith('.json')) {
         const data = JSON.parse(await file.text());
 
-        if (data.version === 1 && Array.isArray(data.flights)) {
-          if (confirm(
-            `Restore full backup? This replaces current SkyLog data (${db.flights.length} flights).`
-          )) {
+        if (
+          data.version === 1 &&
+          Array.isArray(data.flights)
+        ) {
+          if (
+            confirm(
+              `Restore full backup? This replaces current SkyLog data (${db.flights.length} flights).`
+            )
+          ) {
             db = { ...fresh(), ...data };
             save();
             applyTheme();
             render();
           }
+
           return;
         }
 
-        throw new Error('JSON file is not a recognised SkyLog backup.');
+        throw new Error(
+          'JSON file is not a recognised SkyLog backup.'
+        );
       }
 
       let sheets = [];
@@ -149,21 +308,33 @@
         }
 
         if (!window.XLSX) {
-          throw new Error('Excel reader could not load. Try again when online.');
+          throw new Error(
+            'Excel reader could not load. Try again when online.'
+          );
         }
 
         const workbook = XLSX.read(
           await file.arrayBuffer(),
-          { type: 'array', cellDates: true, raw: true }
+          {
+            type: 'array',
+            cellDates: true,
+            raw: true
+          }
         );
 
         for (const name of workbook.SheetNames) {
           const rows = XLSX.utils.sheet_to_json(
             workbook.Sheets[name],
-            { header: 1, defval: '', raw: true }
+            {
+              header: 1,
+              defval: '',
+              raw: true
+            }
           );
 
-          if (rows.length) sheets.push({ name, rows });
+          if (rows.length) {
+            sheets.push({ name, rows });
+          }
         }
       }
 
@@ -174,33 +345,48 @@
 
         const parsed = parseDGCAFixed(sheet.rows);
 
-        if (parsed.length && (!best || parsed.length > best.parsed.length)) {
-          best = { name: sheet.name, parsed };
+        if (
+          parsed.length &&
+          (!best || parsed.length > best.parsed.length)
+        ) {
+          best = {
+            name: sheet.name,
+            parsed
+          };
         }
       }
 
       if (!best) {
         throw new Error(
-          'Could not identify the DGCA Excel layout. Use the original DGCA workbook, not an Airnext export.'
+          'Could not identify the DGCA Excel layout. Use the original DGCA workbook.'
         );
       }
 
       pendingImport = best.parsed;
 
-      // Automatically populate aircraft and crew lists.
+      // Automatically add aircraft and crew.
       const addFromDGCA = flights => {
-        db.aircraft = Array.isArray(db.aircraft) ? db.aircraft : [];
-        db.crew = Array.isArray(db.crew) ? db.crew : [];
+        db.aircraft = Array.isArray(db.aircraft)
+          ? db.aircraft
+          : [];
+
+        db.crew = Array.isArray(db.crew)
+          ? db.crew
+          : [];
 
         const norm = value =>
-          String(value ?? '').trim().replace(/\s+/g, ' ');
+          String(value ?? '')
+            .trim()
+            .replace(/\s+/g, ' ');
 
         const key = value => norm(value).toUpperCase();
 
         const makeId = () =>
           typeof uid === 'function'
             ? uid()
-            : 'dgca-' + Math.random().toString(36).slice(2, 10);
+            : 'dgca-' + Math.random()
+                .toString(36)
+                .slice(2, 10);
 
         for (const flight of flights) {
           const reg = key(flight.aircraftReg || '');
@@ -210,7 +396,9 @@
             reg &&
             !db.aircraft.some(
               item => key(
-                item.reg || item.registration || item.tailNumber
+                item.reg ||
+                item.registration ||
+                item.tailNumber
               ) === reg
             )
           ) {
@@ -228,13 +416,17 @@
           const names = String(flight.pic || '')
             .split('/')
             .map(norm)
-            .filter(name => name && key(name) !== 'SELF');
+            .filter(
+              name => name && key(name) !== 'SELF'
+            );
 
           for (const name of names) {
             if (
               !db.crew.some(
                 item => key(
-                  item.name || item.fullName || item.crewName
+                  item.name ||
+                  item.fullName ||
+                  item.crewName
                 ) === key(name)
               )
             ) {
@@ -264,12 +456,14 @@
         true
       );
 
-      const previewNotice = document.querySelector('#modal .notice');
+      const previewNotice =
+        document.querySelector('#modal .notice');
 
       if (previewNotice) {
         previewNotice.textContent =
-          'DGCA workbook detected. Flight date, route, departure time and arrival time are read from their DGCA columns. Total duration is calculated from departure and arrival timestamps; the following N:AA columns are separate aircraft/role time categories, not a single total-duration field. PIC / student names determine Solo or Dual.';
+          'DGCA workbook detected. Dates, routes, UTC times, aircraft, crew and landing counts are mapped from DGCA columns. Landing totals are read from Remarks without assuming day or night.';
       }
+
     } catch (error) {
       alert('Import error: ' + error.message);
     }
@@ -284,15 +478,15 @@
         <div class="notice">
           <strong>Offline-first storage.</strong>
           Your records stay in this browser on this device.
-          Export backups regularly to keep a safe copy.
+          Export backups regularly.
         </div>
 
         <div class="two-col">
           <div>
             <h4>Export</h4>
             <p class="sub">
-              Save flights, simulator sessions, aircraft, crew,
-              medicals and settings together.
+              Save flights, simulator sessions, aircraft,
+              crew, medicals and settings.
             </p>
 
             <button class="btn primary small"
@@ -311,8 +505,7 @@
           <div>
             <h4>Import DGCA logbook</h4>
             <p class="sub">
-              Import the original DGCA Excel workbook (.xls / .xlsx)
-              or its CSV export.
+              Import the original DGCA Excel workbook.
             </p>
 
             <button class="btn primary"
@@ -325,10 +518,6 @@
         <div class="divider"></div>
 
         <h4>Restore backup</h4>
-        <p class="sub">
-          A SkyLog JSON backup restores all your local records and settings.
-        </p>
-
         <button class="btn small"
           onclick="document.getElementById('importFile').click()">
           ↑ Restore JSON backup
@@ -336,36 +525,47 @@
 
         <div class="divider"></div>
 
-        <button class="btn danger" onclick="resetData()">
+        <button class="btn danger"
+          onclick="resetData()">
           Reset all local data
         </button>
-
-        <p class="sub">
-          Reset permanently clears this browser's SkyLog data.
-          Export a backup first.
-        </p>
       </div>
     `;
   };
 
-  // Homepage.
+  // Homepage with working total landings.
   window.homePage = function() {
     const stats = flightsStats();
+
+    // THIS is the important connection:
+    // The home dashboard now reads the actual Remarks-based total.
+    const landingTotal = calculateTotalLandings(
+      db.flights || []
+    );
+
+    stats.landings = landingTotal;
+
     const experience = stats.air + stats.sim;
 
     const recent = [...db.flights]
-      .sort((a, b) => (b.date || '').localeCompare(a.date || ''))
+      .sort(
+        (a, b) =>
+          (b.date || '').localeCompare(a.date || '')
+      )
       .slice(0, 3);
 
     return `
       <section class="view">
+
         <div class="hero">
           <div class="hero-row">
             <div>
               <div class="eyebrow">
                 FLIGHT OPERATIONS · PERSONAL LOG
               </div>
+
               <h2>Your hours.<br>Your horizon.</h2>
+
               <p>
                 Every sortie is a step forward.
                 Keep your journey flight-ready.
@@ -373,7 +573,9 @@
             </div>
 
             <div class="hero-stat">
-              <div class="hero-stat-label">TOTAL EXPERIENCE</div>
+              <div class="hero-stat-label">
+                TOTAL EXPERIENCE
+              </div>
               <strong>${dur(experience)}</strong>
             </div>
           </div>
@@ -388,9 +590,9 @@
           )}
 
           ${instrument(
-            String(stats.landings),
+            String(landingTotal),
             'LANDINGS',
-            `${stats.day} day · ${stats.night} night`,
+            'Total · day/night not classified',
             'var(--amber)'
           )}
         </div>
@@ -409,12 +611,15 @@
           <div class="pillstat">
             <b>${dur(stats.xc)}</b>Cross-country
           </div>
+
           <div class="pillstat">
             <b>${dur(stats.instrument)}</b>Instrument
           </div>
+
           <div class="pillstat">
             <b>${db.aircraft.length}</b>Aircraft
           </div>
+
           <div class="pillstat">
             <b>${db.crew.length}</b>Crew / instructors
           </div>
@@ -422,6 +627,7 @@
 
         <div class="section-title">
           <h3>Recent flights</h3>
+
           <button class="btn ghost small"
             onclick="navigate('flights')">
             View all →
@@ -432,15 +638,18 @@
           ${
             recent.length
               ? recent.map((f, i) => flightCard(f, i)).join('')
-              : `<div class="empty">
+              : `
+                <div class="empty">
                   <strong>Your logbook is ready for take-off.</strong>
                   Add your first flight or import your DGCA logbook.
-                </div>`
+                </div>
+              `
           }
         </div>
 
         <div class="section-title">
           <h3>Recency watch</h3>
+
           <button class="btn ghost small"
             onclick="navigate('more');moreTab='recency';render()">
             Manage →
@@ -451,6 +660,7 @@
           ${recencyCards()}
           ${medicalRecencyCards(false)}
         </div>
+
       </section>
     `;
   };
@@ -459,6 +669,7 @@
   window.setAccent = function(accent) {
     db.settings.accent = accent;
     document.body.dataset.accent = accent;
+
     save();
     applyTheme();
     render();
@@ -482,7 +693,6 @@
 
         <p class="sub">
           Choose the SkyLog atmosphere.
-          Your selection is saved on this device.
         </p>
 
         <div class="theme-options">
@@ -504,16 +714,13 @@
         <div class="divider"></div>
 
         <h3>Accent colour</h3>
-        <p class="sub">
-          Choose a colour to update buttons, logo,
-          navigation and focus borders.
-        </p>
 
         <div class="accent-options">
           ${choices.map(([id, label, color]) => `
             <button type="button"
               class="accent-choice ${accent === id ? 'selected' : ''}"
               onclick="setAccent('${id}')">
+
               <span style="background:${color}"></span>
               ${label}
             </button>
@@ -523,9 +730,9 @@
         <div class="divider"></div>
 
         <h3>Time display</h3>
+
         <p class="sub">
           Flight times are UTC in 24-hour HH:MM format.
-          No automatic local-time conversion is applied.
         </p>
       </div>
     `;
@@ -588,18 +795,6 @@
       ) !important;
     }
 
-    .field input:focus,
-    .field select:focus,
-    .field textarea:focus,
-    .search:focus {
-      border-color:var(--accentA,#5aa9e9) !important;
-      box-shadow:0 0 0 3px color-mix(
-        in srgb,
-        var(--accentA,#5aa9e9) 18%,
-        transparent
-      ) !important;
-    }
-
     .accent-options {
       display:flex;
       flex-wrap:wrap;
@@ -628,11 +823,6 @@
 
     .accent-choice.selected {
       border-color:var(--accentA);
-      box-shadow:0 0 0 2px color-mix(
-        in srgb,
-        var(--accentA) 20%,
-        transparent
-      );
     }
 
     .hero-stat strong {
@@ -668,11 +858,6 @@
         font-size:18px;
       }
 
-      .brand small {
-        font-size:8px;
-        letter-spacing:.1em;
-      }
-
       .top-right {
         gap:5px;
       }
@@ -693,14 +878,11 @@
       .hero-stat strong {
         font-size:clamp(34px,9vw,44px) !important;
       }
-
-      .hero-stat-label {
-        font-size:8px;
-      }
     }
   `;
 
   document.head.appendChild(style);
+
   document.querySelector('.backup-action')?.remove();
 
 })();
